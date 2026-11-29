@@ -1,93 +1,104 @@
 WITH
-calc_order_user_stat AS (
-	SELECT user_id, MIN(order_purchase_ts) AS first_order_ts,
-	MAX(order_purchase_ts) AS last_order_ts,
-	COUNT(order_id) AS total_orders,
-	SUM(CASE WHEN order_status = 'Отменено' THEN 1 ELSE 0 END) AS num_canceled_orders
-	FROM ds_ecom.users AS u
-	JOIN ds_ecom.orders AS o USING (buyer_id)
+most_popular_region AS 
+( -- Расчет трех городов с наибольшим количеством заказов
+SELECT
+	region,
+	COUNT(*) AS total_orders_in_reg
+	FROM ds_ecom.users
+	JOIN ds_ecom.orders USING(buyer_id)
 	WHERE order_status IN ('Доставлено', 'Отменено')
-	GROUP BY user_id
+	GROUP BY region
+	ORDER BY total_orders_in_reg DESC
+	LIMIT 3
 ),
-calc_review_user_stat AS (
-SELECT user_id,
-AVG(CASE WHEN review_score = 10 THEN 1
-WHEN review_score = 20 THEN 2 WHEN review_score = 30 THEN 3
-WHEN review_score = 40 THEN 4 WHEN review_score = 50 THEN 5 ELSE review_score END) AS avg_order_rating,
-COUNT(order_id) AS num_orders_with_rating
-FROM ds_ecom.order_reviews
-JOIN ds_ecom.orders USING(order_id)
-JOIN ds_ecom.users USING(buyer_id)
-WHERE order_status IN ('Доставлено', 'Отменено')
-GROUP BY user_id
+orders_with_paym_info AS
+( --Расчет количества покупок по промокоду и покупок с использованием рассрочки в заказах
+	SELECT order_id, 
+	SUM(CASE WHEN payment_type = 'промокод' THEN 1 ELSE 0 END) AS numb_of_used_promo,
+	SUM(CASE WHEN payment_installments > 1 THEN 1 ELSE 0 END) AS numb_of_used_installments
+	FROM ds_ecom.orders
+	JOIN ds_ecom.order_payments USING(order_id)
+	WHERE order_status IN ('Доставлено', 'Отменено')
+	GROUP BY order_id
 ),
-calcul_orders_costs AS(
-	SELECT buyer_id, SUM(price + delivery_cost) AS orders_cost
+orders_cost AS 
+( --Расчет стоимости заказа
+	SELECT order_id, 
+	SUM(price + delivery_cost) AS orders_cost
 	FROM ds_ecom.orders
 	JOIN ds_ecom.order_items USING(order_id)
 	WHERE order_status IN ('Доставлено', 'Отменено')
-	GROUP BY buyer_id
+	GROUP BY order_id
 ),
-calcul_items_user_stat AS (
-	SELECT user_id, SUM(orders_cost) AS total_order_costs,
-	AVG(orders_cost) AS avg_order_cost
-	FROM calcul_orders_costs
-	JOIN ds_ecom.users USING(buyer_id)
-	GROUP BY user_id
-),
-calcul_payments_stat AS(
-	SELECT buyer_id, SUM(CASE WHEN payment_installments != 1 THEN 1 ELSE 0 END) AS num_installment,
-	SUM(CASE WHEN payment_type = 'промокод' THEN 1 ELSE 0 END) AS num_with_promo
-	FROM ds_ecom.order_payments 
+orders_review AS 
+( -- Расчет среднего рейтинга заказов и пометка заказов с рейтингом
+	SELECT order_id, 
+	AVG(CASE WHEN review_score = 10 THEN 1
+	WHEN review_score = 20 THEN 2 WHEN review_score = 30 THEN 3
+	WHEN review_score = 40 THEN 4 WHEN review_score = 50 THEN 5 ELSE review_score END) AS avg_rating,
+	1 AS with_rating --Заказы у которых есть рейтинг это значение будет единичным
+	FROM ds_ecom.order_reviews
 	JOIN ds_ecom.orders USING(order_id)
 	WHERE order_status IN ('Доставлено', 'Отменено')
-	GROUP BY buyer_id
+	GROUP BY order_id
 ),
-calcul_payments_stat_by_users AS(
-	SELECT user_id, SUM(num_installment) AS num_installment_orders,
-	SUM(num_with_promo) AS num_orders_with_promo
-	FROM calcul_payments_stat
-	JOIN ds_ecom.users USING(buyer_id)
-	GROUP BY user_id
+calc_order_user_stat AS 
+( -- Расчет данных для пользователей
+	SELECT user_id, region, 
+	MIN(order_purchase_ts) AS first_order_ts,
+	MAX(order_purchase_ts) AS last_order_ts,
+	COUNT(order_id) AS total_orders,
+	SUM(CASE WHEN order_status = 'Отменено' THEN 1 ELSE 0 END) AS num_canceled_orders,
+	SUM(with_rating) AS num_orders_with_rating,
+	ROUND(AVG(avg_rating), 3) AS avg_order_rating,
+	SUM(orders_cost) AS total_order_costs,
+	ROUND(AVG(orders_cost), 3) AS avg_order_cost,
+	SUM(numb_of_used_promo) AS num_orders_with_promo,
+	SUM(numb_of_used_installments) AS num_installment_orders
+	FROM ds_ecom.users AS u
+	JOIN ds_ecom.orders AS o USING (buyer_id)
+	LEFT JOIN orders_review USING(order_id)
+	LEFT JOIN orders_cost USING(order_id)
+	LEFT JOIN orders_with_paym_info USING(order_id)
+	WHERE order_status IN ('Доставлено', 'Отменено') AND region IN (SELECT region FROM most_popular_region)
+	GROUP BY user_id, region
 ),
-baseClientsInfo AS (
+baseClientsInfo AS 
+( --Базовая информация о клиенте и времени его активности
 SELECT user_id,
 region,
 first_order_ts,
 last_order_ts,
 last_order_ts - first_order_ts AS lifetime
-FROM ds_ecom.users
-JOIN calc_order_user_stat USING(user_id)
-ORDER BY lifetime DESC
+FROM calc_order_user_stat 
 ), 
-infAboutClientsOrders AS(
+infAboutClientsOrders AS
+( -- Информация о заказах клиента
 SELECT user_id,
 total_orders, 
 avg_order_rating, 
 num_orders_with_rating,
 num_canceled_orders,
 num_canceled_orders / total_orders::numeric AS canceled_orders_ratio
-FROM calc_review_user_stat
-JOIN calc_order_user_stat USING(user_id)
+FROM calc_order_user_stat
 ),
-infAboutPay AS (
+infAboutPay AS 
+( -- Информация о платежах
 SELECT user_id, total_order_costs, avg_order_cost, num_installment_orders, num_orders_with_promo
-FROM calcul_items_user_stat
-JOIN calcul_payments_stat_by_users USING(user_id)
+FROM calc_order_user_stat
 ),
-auxiliary_binary_signs AS (
+auxiliary_binary_signs AS 
+( -- Вспомогательные бинарные признаки
 SELECT user_id,
 CASE WHEN num_installment_orders > 0 THEN 1 ELSE 0 END AS used_installments,
 CASE WHEN num_canceled_orders > 0 THEN 1 ELSE 0 END AS used_cancel
 FROM calc_order_user_stat
-JOIN calcul_payments_stat_by_users USING(user_id)
 )
 SELECT *
 FROM baseClientsInfo
 JOIN infAboutClientsOrders USING(user_id)
 JOIN infAboutPay USING(user_id)
 JOIN auxiliary_binary_signs USING(user_id)
-WHERE region IN ('Москва', 'Санкт-Петербург', 'Новосибирск')
 ORDER BY total_orders DESC
 
 
